@@ -214,15 +214,44 @@ function calcFP(pos: number|null, grid: number, fl: boolean, sprint = false): nu
 // ─── Jolpica: season form ─────────────────────────────────────────────────────
 interface DForm { avgPts: number; dnfRate: number; races: number }
 
+const FORM_RACES = 5;
+async function jolpica(path: string, ttl = 3600): Promise<any> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await fetchT(`https://api.jolpi.ca/ergast/f1/${path}`, { next: { revalidate: ttl } }, 5000);
+      if (r.status === 429 && attempt === 0) { await new Promise(res => setTimeout(res, 1100)); continue; }
+      return r.ok ? (await r.json())?.MRData : null;
+    } catch { return null; }
+  }
+  return null;
+}
+/** Zadnjih `need` kompletnih utrka jedne sezone (2 stranice po 100 rezultata = ~9 utrka). */
+async function lastRacesOf(season: number, need: number, ttl: number): Promise<any[]> {
+  if (need <= 0) return [];
+  const head = await jolpica(`${season}/results.json?limit=1`, ttl);
+  const total = parseInt(head?.total ?? "0") || 0;
+  if (!total) return [];
+  const offsets = [Math.max(0, total - 200), Math.max(0, total - 100)].filter((o, i, arr) => arr.indexOf(o) === i);
+  const pages = await Promise.all(offsets.map(o => jolpica(`${season}/results.json?limit=100&offset=${o}`, ttl)));
+  const byRound = new Map<number, any>();
+  for (const pg of pages) for (const race of pg?.RaceTable?.Races ?? []) {
+    const r = parseInt(race.round);
+    const prev = byRound.get(r);
+    byRound.set(r, prev ? { ...race, Results: [...prev.Results, ...race.Results] } : race);
+  }
+  // Samo kompletne utrke (stranica može odrezati dio rezultata na rubu), najnovije prve
+  return [...byRound.entries()].sort((a, b) => b[0] - a[0])
+    .map(([, race]) => race).filter(race => (race.Results?.length ?? 0) >= 18).slice(0, need);
+}
+/** Forma = prosjek fantasy bodova iz ZADNJIH 5 odvoženih utrka.
+ *  Na početku sezone (manje od 5 utrka) dopunjava se zadnjim utrkama prethodne sezone. */
 async function getForm(season: number): Promise<Record<string, DForm>> {
   const s: Record<string,{total:number,races:number,dnfs:number}> = {};
   try {
-    const r = await fetchT(`https://api.jolpi.ca/ergast/f1/${season}/results.json?limit=100&offset=0`,
-      { next: { revalidate: 3600 } }, 8000);
-    if (!r.ok) return {};
-    const data = (await r.json())?.MRData;
-    for (const race of data?.RaceTable?.Races ?? []) {
-      for (const res of race.Results ?? []) {
+    const cur = await lastRacesOf(season, FORM_RACES, 3600);
+    const prev = await lastRacesOf(season - 1, FORM_RACES - cur.length, 86400);
+    for (const race of [...cur, ...prev]) {
+      for (const res of race?.Results ?? []) {
         const code = res.Driver?.code;
         if (!code) continue;
         const pos = (res.status==="Finished"||res.status?.startsWith("+")) ? parseInt(res.position) : null;
@@ -243,12 +272,12 @@ async function getForm(season: number): Promise<Record<string, DForm>> {
 // ─── Jolpica: track history ───────────────────────────────────────────────────
 interface THistory { avgPts: number; dnfRate: number }
 
-async function getTrackHistory(circuitId: string): Promise<{stats:Record<string,THistory>,avgDnfRate:number}> {
+async function getTrackHistory(circuitId: string, season: number): Promise<{stats:Record<string,THistory>,avgDnfRate:number}> {
   const s: Record<string,{total:number,races:number,dnfs:number}> = {};
   let td=0, te=0;
 
   // Fetch all 3 seasons IN PARALLEL (was sequential — up to 18s, now ~6s max)
-  const results = await Promise.all([2023,2024,2025].map(async year => {
+  const results = await Promise.all([season-3, season-2, season-1].map(async year => {
     try {
       const r = await fetchT(
         `https://api.jolpi.ca/ergast/f1/${year}/circuits/${circuitId}/results.json?limit=50`,
@@ -377,43 +406,44 @@ async function getWeekendData(trackId: string, year: number, isSprint: boolean):
     const qualiSimScores: Record<string,number> = {};
     const longRunScores:  Record<string,number> = {};
 
-    // Use /position endpoint for practice (much smaller than /laps which has thousands of rows)
-    // Process max 2 most recent practice sessions to stay within timeout
-    const recentPractice = practiceCompleted
+    // Sve odvožene trening sesije, paralelno; novija sesija vrijedi više (FP3 > FP2 > FP1)
+    const recentPractice = [...practiceCompleted]
       .sort((a,b) => new Date(b.date_start).getTime() - new Date(a.date_start).getTime())
-      .slice(0, 2);
-
-    for (const sess of recentPractice) {
+      .slice(0, 3);
+    const SESSION_W = [0.5, 0.3, 0.2];
+    const perSession = await Promise.all(recentPractice.map(async sess => {
       try {
         const [posRes, drRes] = await Promise.all([
-          fetchT(`https://api.openf1.org/v1/position?session_key=${sess.session_key}`, { next:{revalidate:300} }, 4000),
-          fetchT(`https://api.openf1.org/v1/drivers?session_key=${sess.session_key}`, { next:{revalidate:300} }, 3000),
+          fetchT(`https://api.openf1.org/v1/position?session_key=${sess.session_key}`, { next:{revalidate:300} }, 4500),
+          fetchT(`https://api.openf1.org/v1/drivers?session_key=${sess.session_key}`, { next:{revalidate:300} }, 3500),
         ]);
-        if (!posRes.ok || !drRes.ok) continue;
-
+        if (!posRes.ok || !drRes.ok) return null;
         const positions: any[] = await posRes.json();
         const drs: any[] = await drRes.json();
-
         const num2code: Record<number,string> = {};
         for (const d of drs) if (d.name_acronym) num2code[d.driver_number] = d.name_acronym;
-
-        // Final position per driver (last entry wins)
         const finalPos: Record<number,number> = {};
         for (const p of positions) if (p.position) finalPos[p.driver_number] = p.position;
-
         const n = Object.keys(finalPos).length || 20;
+        const out: Record<string,number> = {};
         for (const [num, pos] of Object.entries(finalPos)) {
           const code = num2code[parseInt(num)];
-          if (!code) continue;
-          // Score: P1 = 1.0, P20 = 0.0
-          const score = parseFloat(((n - pos) / Math.max(n - 1, 1)).toFixed(3));
-          // Both quali-sim and long-run use the same position signal from practice
-          // (we can't distinguish without lap data, but position is still informative)
-          qualiSimScores[code] = qualiSimScores[code] !== undefined
-            ? (qualiSimScores[code] + score) / 2 : score;
-          longRunScores[code] = qualiSimScores[code]; // use same signal
+          if (code) out[code] = (n - pos) / Math.max(n - 1, 1);   // P1 = 1.0, zadnji = 0.0
         }
-      } catch { continue; }
+        return Object.keys(out).length ? out : null;
+      } catch { return null; }
+    }));
+    const acc: Record<string,{sum:number,w:number}> = {};
+    perSession.forEach((sc, i) => {
+      if (!sc) return;
+      for (const [code, v] of Object.entries(sc)) {
+        acc[code] ??= { sum: 0, w: 0 };
+        acc[code].sum += v * SESSION_W[i]; acc[code].w += SESSION_W[i];
+      }
+    });
+    for (const [code, a] of Object.entries(acc)) {
+      const v = parseFloat((a.sum / a.w).toFixed(3));
+      qualiSimScores[code] = v; longRunScores[code] = v;   // bez lap podataka: isti signal
     }
 
     const sessionsCompleted = practiceCompleted.length;
@@ -468,9 +498,10 @@ function calcEV(
 
   // ── Confidence: how much do we trust practice data? (spec §3 Korak 1, §5) ──
   const { noiseLevel, sessionsCompleted } = weekend;
+  // Težina treninga: sva 3 treninga (ili poznata startna mreža) = 40%, 2 = 25%, 1 = 12%
   const practiceWeight =
-    noiseLevel === "low" ? 0.30 :
-    noiseLevel === "medium" ? 0.20 : 0.10;  // high noise → trust practice less
+    noiseLevel === "low" ? 0.40 :
+    noiseLevel === "medium" ? 0.25 : 0.12;
   const historyWeight = 1 - practiceWeight;
 
   // ── Base EV from form + track history (always available) ─────────────────
@@ -540,12 +571,16 @@ function calcEV(
     : 0;
 
   // ── Combine ───────────────────────────────────────────────────────────────
-  const practiceBonus = hasPracticeSignal
-    ? (qualiComponent * 0.5 + raceComponent * 0.5 + overtakeUpside) * practiceWeight
-    : 0;
-
-  const ev = baseEV * historyWeight
-    + practiceBonus
+  // Trening se pretvara u bodove na istoj skali kao forma i kvote (P1 ≈ 35, P10 ≈ 2),
+  // pa P1 u treninzima stvarno pomiče vozača — prije je donosio najviše ~+3 boda.
+  let practiceEV = 0;
+  if (hasPracticeSignal) {
+    const GP: Record<number,number> = {1:25,2:18,3:15,4:12,5:10,6:8,7:6,8:4,9:2,10:1};
+    const qPos = Math.round(1 + (1 - (qScore ?? lScore!)) * 19);
+    const rPos = Math.round(1 + (1 - (lScore ?? qScore!)) * 19);
+    practiceEV = (GP[rPos] ?? 0) + Math.max(0, 11 - qPos) + overtakeUpside;
+  }
+  const ev = (hasPracticeSignal ? baseEV * historyWeight + practiceEV * practiceWeight : baseEV)
     - riskPenalty
     + confidenceAdj;
 
@@ -1208,7 +1243,8 @@ export async function POST(req: NextRequest) {
 
     const isFresh = mode==="fresh";
     const circuitId = CIRCUIT_IDS[track.id]??track.id;
-    tick(`mode=${mode} track=${track.id} circuitId=${circuitId}`);
+    const season = parseInt(String(track.date ?? "").slice(0,4)) || new Date().getFullYear();
+    tick(`mode=${mode} track=${track.id} circuitId=${circuitId} season=${season}`);
 
     // 1. Fetch external data
     const emptyForm: Record<string, DForm> = {};
@@ -1223,15 +1259,15 @@ export async function POST(req: NextRequest) {
     const emptyOdds: OddsData = { winProb:{}, oddsEV:{}, bookmakerCount:0, eventName:"", available:false };
     const [driverForm, trackResult, weekend, odds] = await Promise.all([
       Promise.race([
-        getForm(2026),
+        getForm(season),
         new Promise<Record<string,DForm>>(r=>setTimeout(()=>r(emptyForm), 6000)),
       ]),
       Promise.race([
-        getTrackHistory(circuitId),
+        getTrackHistory(circuitId, season),
         new Promise<typeof emptyTrack>(r=>setTimeout(()=>r(emptyTrack), 6000)),
       ]),
       Promise.race([
-        getWeekendData(track.id, 2026, !!track.isSprint),
+        getWeekendData(track.id, season, !!track.isSprint),
         new Promise<WeekendData>(r=>setTimeout(()=>r(weekendFallback), 6000)),
       ]),
       Promise.race([
@@ -1343,11 +1379,11 @@ export async function POST(req: NextRequest) {
       tick(`limitless: ${lim.drivers?.join(",")} + ${lim.constructors?.join(",")} EV=${lim.totalEV} vs ${curEV.toFixed(1)} gain=${gain}`);
     }
 
-    const baseChips = scoreChips(availableChips, track, 22, avgDnfRate, pred, isNewTrack, ffResult, postQuali,
+    const baseChips = scoreChips(availableChips, track, TRACKS_2025.length, avgDnfRate, pred, isNewTrack, ffResult, postQuali,
       limitless ? limitless.gain : null);
     const { scores: plannedChips, plan: chipPlan } = planEndgameChips(
       baseChips, track, laterTracks,
-      (tid) => { const t = TRACKS_2025.find(x => x.id === tid)!; return scoreChips(availableChips, t, 22, avgDnfRate, pred, false, null, false); },
+      (tid) => { const t = TRACKS_2025.find(x => x.id === tid)!; return scoreChips(availableChips, t, TRACKS_2025.length, avgDnfRate, pred, false, null, false); },
       postQuali);
     if (chipPlan.active) tick(`endgame chip plan: ${JSON.stringify(chipPlan.plan)} wasted=${chipPlan.wasted}`);
     const chipScores = plannedChips.filter(c => !postQuali || c.chip === "final_fix");
