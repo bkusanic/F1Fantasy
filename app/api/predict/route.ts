@@ -1137,7 +1137,7 @@ function planEndgameChips(
 
 function scoreChips(chips:string[],track:{isSprint:boolean;circuitType:string;round:number;id?:string},
   totalRounds:number,avgDnfRate:number,pred:number,isNewTrack:boolean=false,
-  ff:FinalFixResult|null=null,postQuali:boolean=false):ChipScore[]{
+  ff:FinalFixResult|null=null,postQuali:boolean=false,limGain:number|null=null):ChipScore[]{
   // New track (no Jolpica history): risk is UNKNOWN, not low.
   // Default avgDnfRate (0.08) would understate it — assume elevated risk instead.
   const effDnf = isNewTrack ? Math.max(avgDnfRate, 0.18) : avgDnfRate;
@@ -1145,7 +1145,16 @@ function scoreChips(chips:string[],track:{isSprint:boolean;circuitType:string;ro
   return chips.map(chip=>{
     let score=0,reason="";
     switch(chip){
-      case"limitless":score=Math.round(pred*55+(track.isSprint?30:5)-(isNewTrack?15:0));
+      case"limitless":
+        if (limGain !== null) {
+          // Stvarni dobitak: najbolji tim bez ograničenja budžeta vs tvoj trenutni tim
+          score = Math.max(10, Math.min(98, Math.round(25 + limGain * 1.2)));
+          reason = limGain >= 15
+            ? `Limitless tim donosi ≈ +${limGain.toFixed(0)} bodova više nego tvoj tim s preporučenim transferima.`
+            : `Limitless donosi samo ≈ +${limGain.toFixed(0)} bodova više nego tvoj tim s preporučenim transferima — ne isplati se trošiti ga ovdje.`;
+          break;
+        }
+        score=Math.round(pred*55+(track.isSprint?30:5)-(isNewTrack?15:0));
         reason=isNewTrack?"Nova staza — previše nepoznanica za Limitless, sačuvaj."
           :track.isSprint?"Sprint + predvidiva staza — idealno za Limitless."
           :pred>0.65?`Predvidiva (${Math.round(pred*100)}%) — dobar timing.`:"Sačuvaj za Monza/Bahrain.";break;
@@ -1195,7 +1204,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const {mode="existing",team,track,allDriverData={},constructorData={},
       availableChips=[],freeTransfers=2,remainingBudget=2,totalBudget=100,
-      phase="pre_quali", manualGrid=null} = body;
+      phase="pre_quali", manualGrid=null, activeChip=null} = body;
 
     const isFresh = mode==="fresh";
     const circuitId = CIRCUIT_IDS[track.id]??track.id;
@@ -1281,13 +1290,6 @@ export async function POST(req: NextRequest) {
         : " Kraj sezone — više chipova nego utrka, pa se čuvanje ne isplati.";
     }
 
-    const baseChips = scoreChips(availableChips, track, 22, avgDnfRate, pred, isNewTrack, ffResult, postQuali);
-    const { scores: plannedChips, plan: chipPlan } = planEndgameChips(
-      baseChips, track, laterTracks,
-      (tid) => { const t = TRACKS_2025.find(x => x.id === tid)!; return scoreChips(availableChips, t, 22, avgDnfRate, pred, false, null, false); },
-      postQuali);
-    if (chipPlan.active) tick(`endgame chip plan: ${JSON.stringify(chipPlan.plan)} wasted=${chipPlan.wasted}`);
-    const chipScores = plannedChips.filter(c => !postQuali || c.chip === "final_fix");
     let optResult: any = {};
     let noTransferScore = 0;
 
@@ -1314,6 +1316,41 @@ export async function POST(req: NextRequest) {
       tick(`transfer optimizer done: ${optResult.transfers?.length} transfers`);
     }
 
+    // Limitless: najbolji tim bez ograničenja budžeta, uspoređen s tvojim trenutnim timom
+    let limitless: any = null;
+    if (!isFresh && !postQuali && availableChips.includes("limitless")) {
+      const dAll = Object.entries(allDriverData as Record<string,any>).map(([code,d]:any)=>({
+        code, price:d.price as number, ev:evMap[code]?.ev??0,
+        dnfRate:driverForm[code]?.dnfRate??0.08, avgPts:driverForm[code]?.avgPts??0 }));
+      const cAll = Object.entries(constructorData as Record<string,any>)
+        .map(([id,c]:any)=>({id, price:c.price as number, ev:evMap[id]?.ev??0}));
+      const lim = freshOptimize(dAll, cAll, 1000);
+      const curD: string[] = team?.drivers ?? [], curC: string[] = team?.constructors ?? [];
+      const boostCur = team?.captain && curD.includes(team.captain) ? team.captain
+        : curD.reduce((b,c)=> (evMap[c]?.ev??0) > (evMap[b]?.ev??-1e9) ? c : b, curD[0] ?? "");
+      const curEV = [...curD, ...curC].reduce((s,c)=>s+(evMap[c]?.ev??0),0) + (evMap[boostCur]?.ev??0);
+      // Usporedba s ALTERNATIVOM: bez Limitlessa bi ionako iskoristio preporučene (besplatne) transfere
+      const transfersGain = Math.max(0, optResult?.totalNetGain ?? 0);
+      const altEV = curEV + transfersGain;
+      const gain = parseFloat(((lim.totalEV ?? 0) - altEV).toFixed(1));
+      limitless = { drivers: lim.drivers, constructors: lim.constructors, boost: lim.boostDriver,
+        totalEV: lim.totalEV, cost: lim.totalCost, currentEV: parseFloat(curEV.toFixed(1)),
+        transfersGain: parseFloat(transfersGain.toFixed(1)), altEV: parseFloat(altEV.toFixed(1)), gain,
+        driversIn: (lim.drivers??[]).filter((d:string)=>!curD.includes(d)),
+        driversOut: curD.filter(d=>!(lim.drivers??[]).includes(d)),
+        constructorsIn: (lim.constructors??[]).filter((c:string)=>!curC.includes(c)),
+        constructorsOut: curC.filter(c=>!(lim.constructors??[]).includes(c)) };
+      tick(`limitless: ${lim.drivers?.join(",")} + ${lim.constructors?.join(",")} EV=${lim.totalEV} vs ${curEV.toFixed(1)} gain=${gain}`);
+    }
+
+    const baseChips = scoreChips(availableChips, track, 22, avgDnfRate, pred, isNewTrack, ffResult, postQuali,
+      limitless ? limitless.gain : null);
+    const { scores: plannedChips, plan: chipPlan } = planEndgameChips(
+      baseChips, track, laterTracks,
+      (tid) => { const t = TRACKS_2025.find(x => x.id === tid)!; return scoreChips(availableChips, t, 22, avgDnfRate, pred, false, null, false); },
+      postQuali);
+    if (chipPlan.active) tick(`endgame chip plan: ${JSON.stringify(chipPlan.plan)} wasted=${chipPlan.wasted}`);
+    const chipScores = plannedChips.filter(c => !postQuali || c.chip === "final_fix");
     // 4. Build Groq prompt (trimmed to avoid large payloads)
     tick("START Groq");
     const teamCodes = isFresh ? (optResult.drivers??[]) : (team?.drivers??[]);
@@ -1449,6 +1486,23 @@ export async function POST(req: NextRequest) {
         :`${fc} besplatn${fc===1?"i":"a"} transfer${pc>0?` + ${pc} plaćen${pc===1?"i":"a"} (−${pc*10} pts)`:""} · neto: +${resp.totalNetGain} pts`;
       resp.predictedPoints   = Object.fromEntries((team?.drivers??[]).map((c:string)=>[c,expPts[c]??0]));
       resp.constructorPoints = Object.fromEntries((team?.constructors??[]).map((c:string)=>[c,expPts[c]??0]));
+
+      // ── Limitless: prikaži tim bez ograničenja budžeta ──
+      if (limitless) {
+        resp.limitless = limitless;
+        if (activeChip === "limitless") {
+          resp.limitlessActive = true;
+          resp.transfers = []; resp.weakLinks = [];
+          resp.totalNetGain = limitless.gain; resp.totalTransferCost = 0;
+          resp.totalExpectedPointsAfterTransfers = limitless.totalEV;
+          resp.drsBoostRecommendation = { driverId: limitless.boost,
+            reason: "Vozač s najvišim EV-om u Limitless timu." };
+          resp.recommendedTeam = { drivers: limitless.drivers, constructors: limitless.constructors,
+            changedDrivers: limitless.driversIn, changedConstructors: limitless.constructorsIn, unchanged: false };
+          resp.transferSummary = `♾️ Limitless: ${limitless.driversIn.length + limitless.constructorsIn.length} izmjena, `+
+            `cijena tima $${limitless.cost}M (bez ograničenja) · ≈ +${limitless.gain} pts. Nakon utrke tim se vraća na trenutni.`;
+        }
+      }
 
       // ── Nakon GP kvalifikacija tim je zaključan: jedini mogući potez je Final Fix ──
       if (postQuali) {

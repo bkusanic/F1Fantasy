@@ -1191,6 +1191,39 @@ function ResultView({
         {/* Bottom strip: changes + chip */}
         <div style={{ background: S.card, border: `1px solid ${S.border}`, borderRadius: 6,
           overflow: "hidden" }}>
+          {/* Limitless tim (kad je Limitless preporučen ili aktiviran) */}
+          {prediction.limitless && !prediction.postQuali &&
+            (prediction.limitlessActive || prediction.bestChip === "limitless") && (() => {
+            const L = prediction.limitless;
+            const col = L.gain >= 15 ? "#5AB4FF" : S.gold;
+            return (
+              <div style={{ padding: "14px 20px", borderBottom: `1px solid ${S.border}`, background: col + "12" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 16 }}>♾️</span>
+                  <span style={{ fontSize: 14, fontWeight: 900, color: col }}>
+                    {prediction.limitlessActive ? "LIMITLESS TIM (chip aktivan)" : "AKO AKTIVIRAŠ LIMITLESS"}</span>
+                  <strong style={{ color: S.gold, fontFamily: "monospace" }}>≈ +{L.gain} pts</strong>
+                  <span style={{ color: S.muted, fontSize: 12, fontFamily: "monospace" }}>
+                    (tvoj tim{L.transfersGain > 0 ? " + preporučeni transferi" : ""}: {L.altEV} → Limitless: {L.totalEV} · cijena ${L.cost}M)</span>
+                </div>
+                <div style={{ fontFamily: "monospace", fontSize: 13, color: S.white, marginTop: 8, lineHeight: 1.8 }}>
+                  {L.drivers.map((d: string) => (
+                    <span key={d} style={{ marginRight: 10, color: L.driversIn.includes(d) ? "#4ADE80" : S.white }}>
+                      {d}{d === L.boost ? " ⚡2×" : ""}</span>))}
+                  <span style={{ color: S.muted }}> | </span>
+                  {L.constructors.map((c: string) => (
+                    <span key={c} style={{ marginRight: 10, color: L.constructorsIn.includes(c) ? "#4ADE80" : S.white }}>
+                      {c}</span>))}
+                </div>
+                {(L.driversOut.length + L.constructorsOut.length) > 0 && (
+                  <div style={{ fontSize: 12, color: S.silver, marginTop: 4 }}>
+                    Van: {[...L.driversOut, ...L.constructorsOut].join(", ")} · zeleno = novo.
+                    Limitless vrijedi samo ovaj vikend — nakon utrke tim se vraća na trenutni, a transferi napravljeni uz Limitless se ne pamte.
+                  </div>)}
+              </div>
+            );
+          })()}
+
           {/* Final Fix (nakon GP kvalifikacija) */}
           {prediction.postQuali && (() => {
             const ff = prediction.finalFix ?? {};
