@@ -1,0 +1,41 @@
+name: Season setup (kalendar + rosteri)
+
+# Pokreće se RUČNO, jednom na početku sezone, kad F1 otvori Fantasy igru za novu godinu:
+# Actions → "Season setup" → Run workflow → upiši godinu.
+on:
+  workflow_dispatch:
+    inputs:
+      year:
+        description: "Sezona (npr. 2027)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  season:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Kalendar, rosteri i početne cijene
+        run: node scripts/sync-season.mjs "${{ github.event.inputs.year }}"
+
+      - name: Commit & push
+        run: |
+          if git diff --quiet lib/constants.ts app/api/predict/route.ts; then
+            echo "Nema promjena."
+          else
+            git config user.name "f1-season-bot"
+            git config user.email "actions@github.com"
+            git add lib/constants.ts app/api/predict/route.ts
+            git commit -m "Priprema sezone ${{ github.event.inputs.year }}: kalendar i rosteri"
+            git pull --rebase origin main
+            git push
+          fi
